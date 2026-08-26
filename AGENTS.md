@@ -21,6 +21,10 @@ Purpose: local-first, read-only bank transaction archive CLI.
 - `make ci`: format, lint, test.
 - `go run ./cmd/gobankcli --help`: quick CLI smoke test.
 
+## Local skills
+
+- Real CLI verification: read `skills/verify-gobankcli/SKILL.md`; invoke `$verify-gobankcli`.
+
 ## CLI Rules
 
 - stdout: requested data only.

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+CONTROL="$SCRIPT_DIR/control-gobankcli"
+RUN_ID="${1:-verify-$(date -u +%Y%m%dt%H%M%Sz)-$$}"
+STATE="$($CONTROL path "$RUN_ID" state)"
+
+cleanup_on_exit() {
+  local exit_code=$?
+  trap - EXIT
+  if [ -d "$STATE" ]; then
+    "$CONTROL" cleanup "$RUN_ID" || true
+  fi
+  exit "$exit_code"
+}
+trap cleanup_on_exit EXIT
+
+"$CONTROL" launch "$RUN_ID"
+"$CONTROL" doctor "$RUN_ID"
+"$CONTROL" run "$RUN_ID" doctor-json json doctor
+"$CONTROL" run "$RUN_ID" status-json json status
+"$CONTROL" run "$RUN_ID" status-plain plain status
+"$CONTROL" run "$RUN_ID" query-list json query \
+  "select booking_date, amount, description from transactions order by booking_date"
+"$CONTROL" run "$RUN_ID" sql-count json sql \
+  "select count(*) as transaction_count from transactions"
+
+set +e
+"$CONTROL" run "$RUN_ID" query-write-guard human query \
+  "delete from transactions"
+guard_exit=$?
+set -e
+[ "$guard_exit" -eq 1 ] || {
+  printf 'write guard exit code: got %s, want 1\n' "$guard_exit" >&2
+  exit 1
+}
+"$CONTROL" run "$RUN_ID" status-after-query json status
+
+EXPORT_PATH="$STATE/exports/july-2026.csv"
+"$CONTROL" run "$RUN_ID" export-file json export \
+  --from 2026-07-01 --to 2026-07-31 --out "$EXPORT_PATH"
+"$CONTROL" capture "$RUN_ID" export-july "$EXPORT_PATH"
+"$CONTROL" run "$RUN_ID" export-stdout human export \
+  --from 2026-07-01 --to 2026-07-31 --out -
+
+EVIDENCE="$($CONTROL path "$RUN_ID" evidence)"
+grep -F '"config_exists": true' "$EVIDENCE/doctor-json.typescript" >/dev/null
+grep -F '"transactions": 3' "$EVIDENCE/status-json.typescript" >/dev/null
+grep -F 'transactions: 3' "$EVIDENCE/status-plain.typescript" >/dev/null
+grep -F 'Synthetic groceries' "$EVIDENCE/query-list.typescript" >/dev/null
+grep -F '"3"' "$EVIDENCE/sql-count.typescript" >/dev/null
+grep -F 'only read-only select queries are allowed' "$EVIDENCE/query-write-guard.typescript" >/dev/null
+grep -F '"transactions": 3' "$EVIDENCE/status-after-query.typescript" >/dev/null
+grep -F '"rows": 3' "$EVIDENCE/export-file.typescript" >/dev/null
+grep -F 'Synthetic transit pass' "$EVIDENCE/export-stdout.typescript" >/dev/null
+
+"$CONTROL" cleanup "$RUN_ID"
+trap - EXIT
+printf 'workflow: passed\nrun_id: %s\nevidence: %s\n' "$RUN_ID" "$EVIDENCE"

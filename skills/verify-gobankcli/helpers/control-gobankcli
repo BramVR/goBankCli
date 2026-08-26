@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+umask 077
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd -P)"
+TMP_BASE="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+STATE_PREFIX="$TMP_BASE/gobankcli-verify-"
+EVIDENCE_ROOT="$REPO_ROOT/.verification/verify-gobankcli"
+
+usage() {
+  printf '%s\n' \
+    'usage:' \
+    '  control-gobankcli launch <run-id>' \
+    '  control-gobankcli doctor <run-id>' \
+    '  control-gobankcli run <run-id> <evidence-id> <human|json|plain> <command> [args...]' \
+    '  control-gobankcli capture <run-id> <evidence-id> <state-file>' \
+    '  control-gobankcli path <run-id> <state|evidence|config|db|binary>' \
+    '  control-gobankcli cleanup <run-id>' >&2
+}
+
+die() {
+  printf 'verify-gobankcli: %s\n' "$*" >&2
+  exit 1
+}
+
+validate_name() {
+  local value="$1"
+  local kind="$2"
+  case "$value" in
+    ''|*[!a-z0-9-]*) die "$kind must contain only lowercase letters, digits, and hyphens" ;;
+  esac
+  [ "${#value}" -le 64 ] || die "$kind is too long"
+}
+
+state_path() {
+  printf '%s%s\n' "$STATE_PREFIX" "$1"
+}
+
+evidence_path() {
+  printf '%s/%s\n' "$EVIDENCE_ROOT" "$1"
+}
+
+config_path() {
+  printf '%s/config/gobankcli/config.toml\n' "$(state_path "$1")"
+}
+
+db_path() {
+  printf '%s/data/gobankcli/gobankcli.db\n' "$(state_path "$1")"
+}
+
+binary_path() {
+  printf '%s/bin/gobankcli\n' "$(state_path "$1")"
+}
+
+seed_binary_path() {
+  printf '%s/bin/seed-gobankcli\n' "$(state_path "$1")"
+}
+
+marker_value() {
+  local marker="$1"
+  local key="$2"
+  sed -n "s/^${key}=//p" "$marker"
+}
+
+write_marker() {
+  local run_id="$1"
+  local phase="$2"
+  local binary_sha="${3:-}"
+  local state
+  local evidence
+  local marker
+  state="$(state_path "$run_id")"
+  evidence="$(evidence_path "$run_id")"
+  marker="$state/.verify-gobankcli-owned"
+  printf 'run_id=%s\nuid=%s\nrepo_root=%s\nstate_dir=%s\nevidence_dir=%s\nphase=%s\nbinary_sha256=%s\n' \
+    "$run_id" "$(id -u)" "$REPO_ROOT" "$state" "$evidence" "$phase" "$binary_sha" > "$marker"
+}
+
+assert_common_ownership() {
+  local run_id="$1"
+  local state
+  local evidence
+  local marker
+  state="$(state_path "$run_id")"
+  evidence="$(evidence_path "$run_id")"
+  marker="$state/.verify-gobankcli-owned"
+
+  case "$state" in
+    "$STATE_PREFIX"*) ;;
+    *) die "state path escaped the verification prefix: $state" ;;
+  esac
+  [ -d "$state" ] || die "state directory is missing: $state"
+  [ ! -L "$state" ] || die "state directory is a symlink: $state"
+  [ -f "$marker" ] || die "ownership marker is missing: $marker"
+  [ ! -L "$marker" ] || die "ownership marker is a symlink: $marker"
+  [ "$(marker_value "$marker" run_id)" = "$run_id" ] || die "ownership marker run ID mismatch"
+  [ "$(marker_value "$marker" uid)" = "$(id -u)" ] || die "ownership marker user mismatch"
+  [ "$(marker_value "$marker" repo_root)" = "$REPO_ROOT" ] || die "ownership marker repository mismatch"
+  [ "$(marker_value "$marker" state_dir)" = "$state" ] || die "ownership marker state path mismatch"
+  [ "$(marker_value "$marker" evidence_dir)" = "$evidence" ] || die "ownership marker evidence path mismatch"
+}
+
+assert_ready() {
+  local run_id="$1"
+  local state
+  local marker
+  local binary
+  local expected_sha
+  local actual_sha
+  assert_common_ownership "$run_id"
+  state="$(state_path "$run_id")"
+  marker="$state/.verify-gobankcli-owned"
+  binary="$(binary_path "$run_id")"
+  [ "$(marker_value "$marker" phase)" = "ready" ] || die "verification state is not ready"
+  [ -x "$binary" ] || die "verification binary is missing: $binary"
+  [ ! -L "$binary" ] || die "verification binary is a symlink: $binary"
+  expected_sha="$(marker_value "$marker" binary_sha256)"
+  actual_sha="$(shasum -a 256 "$binary" | awk '{print $1}')"
+  [ -n "$expected_sha" ] && [ "$actual_sha" = "$expected_sha" ] || die "verification binary hash mismatch"
+}
+
+sanitized_env() {
+  local run_id="$1"
+  shift
+  local state
+  state="$(state_path "$run_id")"
+  env -i \
+    PATH='/usr/bin:/bin:/usr/sbin:/sbin' \
+    HOME="$state/home" \
+    XDG_CONFIG_HOME="$state/config" \
+    XDG_DATA_HOME="$state/data" \
+    TMPDIR="$state/tmp" \
+    LC_ALL=C \
+    TERM=dumb \
+    "$@"
+}
+
+run_cli() {
+  local run_id="$1"
+  local evidence_id="$2"
+  local mode="$3"
+  local command_name="$4"
+  shift 4
+  local state
+  local evidence
+  local binary
+  local transcript
+  local metadata
+  local exit_file
+  local active
+  local started_at
+  local process_command
+  local exit_code
+  local mode_flag=''
+  local arg
+  local -a cli_args
+
+  validate_name "$evidence_id" 'evidence ID'
+  assert_ready "$run_id"
+  case "$mode" in
+    human) ;;
+    json) mode_flag='--json' ;;
+    plain) mode_flag='--plain' ;;
+    *) die "output mode must be human, json, or plain" ;;
+  esac
+  case "$command_name" in
+    init|doctor|status|query|sql|export) ;;
+    *) die "command is not offline-allowlisted: $command_name" ;;
+  esac
+
+  state="$(state_path "$run_id")"
+  evidence="$(evidence_path "$run_id")"
+  binary="$(binary_path "$run_id")"
+  transcript="$evidence/$evidence_id.typescript"
+  metadata="$evidence/$evidence_id.command.txt"
+  exit_file="$evidence/$evidence_id.exit-code.txt"
+  active="$state/active-run.txt"
+  [ ! -e "$transcript" ] && [ ! -e "$metadata" ] && [ ! -e "$exit_file" ] || die "evidence ID already exists: $evidence_id"
+  [ ! -e "$active" ] || die "another verification command is active"
+
+  cli_args=("--config" "$(config_path "$run_id")" "--db" "$(db_path "$run_id")" "--no-input")
+  [ -z "$mode_flag" ] || cli_args+=("$mode_flag")
+  cli_args+=("$command_name")
+  for arg in "$@"; do
+    cli_args+=("$arg")
+  done
+
+  started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  process_command="$binary ${cli_args[*]}"
+  printf 'pid=%s\nppid=%s\nstarted_at=%s\nprocess_command=%s\nevidence_id=%s\n' \
+    "$$" "$PPID" "$started_at" "$process_command" "$evidence_id" > "$active"
+  {
+    printf 'started_at=%s\n' "$started_at"
+    printf 'runner_pid=%s\nrunner_ppid=%s\n' "$$" "$PPID"
+    printf 'working_directory=%s\n' "$REPO_ROOT"
+    printf 'command='
+    printf '%q ' "$binary" "${cli_args[@]}"
+    printf '\n'
+  } > "$metadata"
+
+  set +e
+  sanitized_env "$run_id" /usr/bin/script -q -e "$transcript" "$binary" "${cli_args[@]}"
+  exit_code=$?
+  set -e
+  unlink "$active"
+  printf '%s\n' "$exit_code" > "$exit_file"
+  printf 'finished_at=%s\nexit_code=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$exit_code" >> "$metadata"
+  return "$exit_code"
+}
+
+launch() {
+  local run_id="$1"
+  local state
+  local evidence
+  local binary
+  local seed_binary
+  local binary_sha
+  state="$(state_path "$run_id")"
+  evidence="$(evidence_path "$run_id")"
+  binary="$(binary_path "$run_id")"
+  seed_binary="$(seed_binary_path "$run_id")"
+  [ ! -e "$state" ] || die "state path already exists: $state"
+  [ ! -e "$evidence" ] || die "evidence path already exists: $evidence"
+
+  mkdir -p "$state/bin" "$state/home" "$state/config" "$state/data" "$state/tmp" "$state/go-cache" "$state/go-tmp" "$evidence"
+  write_marker "$run_id" building
+  git -C "$REPO_ROOT" status --short --untracked-files=all > "$evidence/worktree-before.txt"
+  printf 'GOCACHE=%s GOTMPDIR=%s go build -o %s ./cmd/gobankcli\nGOCACHE=%s GOTMPDIR=%s go build -o %s ./skills/verify-gobankcli/helpers/seed.go\n' \
+    "$state/go-cache" "$state/go-tmp" "$binary" "$state/go-cache" "$state/go-tmp" "$seed_binary" > "$evidence/build.command.txt"
+  (
+    cd "$REPO_ROOT"
+    GOCACHE="$state/go-cache" GOTMPDIR="$state/go-tmp" go build -o "$binary" ./cmd/gobankcli
+    GOCACHE="$state/go-cache" GOTMPDIR="$state/go-tmp" go build -o "$seed_binary" ./skills/verify-gobankcli/helpers/seed.go
+  ) > "$evidence/build.log" 2>&1
+  binary_sha="$(shasum -a 256 "$binary" | awk '{print $1}')"
+  write_marker "$run_id" ready "$binary_sha"
+  printf 'binary=%s\nsha256=%s\n' "$binary" "$binary_sha" > "$evidence/build.txt"
+
+  run_cli "$run_id" setup-init json init --force
+  sanitized_env "$run_id" "$seed_binary" --db "$(db_path "$run_id")" > "$evidence/synthetic-fixture.json"
+  printf 'launch_complete_at=%s\nstate_dir=%s\nevidence_dir=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$state" "$evidence" > "$evidence/launch.txt"
+  printf 'state: %s\nevidence: %s\n' "$state" "$evidence"
+}
+
+doctor() {
+  local run_id="$1"
+  local state
+  local evidence
+  local config
+  local db
+  local binary
+  local output
+  assert_ready "$run_id"
+  state="$(state_path "$run_id")"
+  evidence="$(evidence_path "$run_id")"
+  config="$(config_path "$run_id")"
+  db="$(db_path "$run_id")"
+  binary="$(binary_path "$run_id")"
+  [ ! -e "$state/active-run.txt" ] || die "a verification command is still active"
+  [ -f "$config" ] && [ ! -L "$config" ] || die "isolated config is missing or unsafe"
+  [ -f "$db" ] && [ ! -L "$db" ] || die "isolated database is missing or unsafe"
+  [ -f "$evidence/synthetic-fixture.json" ] || die "synthetic fixture record is missing"
+  case "$config" in "$state"/*) ;; *) die "config escaped task state" ;; esac
+  case "$db" in "$state"/*) ;; *) die "database escaped task state" ;; esac
+
+  output="$(sanitized_env "$run_id" "$binary" --config "$config" --db "$db" --no-input --json doctor)"
+  printf '%s\n' "$output" | grep -F '"config_exists": true' >/dev/null || die "doctor did not find the isolated config"
+  printf '%s\n' "$output" | grep -F '"db_exists": true' >/dev/null || die "doctor did not find the isolated database"
+  printf '%s\n' "$output" | grep -F '"gocardless_configured": false' >/dev/null || die "GoCardless credentials reached the isolated process"
+  printf '%s\n' "$output" | grep -F '"enablebanking_configured": false' >/dev/null || die "Enable Banking credentials reached the isolated process"
+  printf 'doctor: safe\nstate: %s\nbinary: %s\nprovider_credentials: absent\n' "$state" "$binary"
+}
+
+capture_file() {
+  local run_id="$1"
+  local evidence_id="$2"
+  local source="$3"
+  local state
+  local evidence
+  local source_dir
+  local source_base
+  local resolved_source
+  local destination
+  validate_name "$evidence_id" 'evidence ID'
+  assert_ready "$run_id"
+  state="$(state_path "$run_id")"
+  evidence="$(evidence_path "$run_id")"
+  [ -f "$source" ] && [ ! -L "$source" ] || die "capture source is missing or is a symlink: $source"
+  source_dir="$(CDPATH= cd -- "$(dirname -- "$source")" && pwd -P)"
+  source_base="$(basename -- "$source")"
+  resolved_source="$source_dir/$source_base"
+  case "$resolved_source" in "$state"/*) ;; *) die "capture source is outside task state" ;; esac
+  mkdir -p "$evidence/files"
+  destination="$evidence/files/$evidence_id-$source_base"
+  [ ! -e "$destination" ] || die "captured evidence already exists: $destination"
+  cp -p "$resolved_source" "$destination"
+  shasum -a 256 "$destination" > "$evidence/files/$evidence_id.sha256"
+  stat -f 'mode=%Sp size=%z path=%N' "$destination" > "$evidence/files/$evidence_id.stat.txt"
+  printf '%s\n' "$destination"
+}
+
+cleanup() {
+  local run_id="$1"
+  local state
+  local evidence
+  local active
+  local active_pid
+  local recorded_command
+  state="$(state_path "$run_id")"
+  evidence="$(evidence_path "$run_id")"
+  assert_common_ownership "$run_id"
+  active="$state/active-run.txt"
+  if [ -f "$active" ]; then
+    active_pid="$(marker_value "$active" pid)"
+    recorded_command="$(marker_value "$active" process_command)"
+    if [ -n "$active_pid" ] && kill -0 "$active_pid" 2>/dev/null; then
+      printf 'active_pid=%s\nrecorded_command=%s\n' \
+        "$active_pid" "$recorded_command" > "$evidence/cleanup-blocked.txt"
+      die "task-owned command is still active; stop that exact PTY command, then retry cleanup"
+    fi
+    unlink "$active"
+  fi
+  [ -d "$evidence" ] || die "evidence directory is missing; refusing cleanup"
+  find "$evidence" -type f -print | sort > "$evidence/evidence-before-cleanup.txt"
+  printf 'cleanup_started_at=%s\nstate_dir=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$state" > "$evidence/cleanup.txt"
+  rm -rf -- "$state"
+  [ ! -e "$state" ] || die "task state remains after cleanup"
+  [ -d "$evidence" ] || die "evidence was removed during cleanup"
+  git -C "$REPO_ROOT" status --short --untracked-files=all > "$evidence/worktree-after.txt"
+  cmp -s "$evidence/worktree-before.txt" "$evidence/worktree-after.txt" || die "worktree changed during the verification run; inspect evidence/worktree-after.txt"
+  git -C "$REPO_ROOT" check-ignore -q "$evidence" || die "evidence directory is not ignored by git"
+  printf 'cleanup_finished_at=%s\nstate_removed=true\nevidence_retained=true\nworktree_unchanged=true\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$evidence/cleanup.txt"
+  printf 'cleanup: safe\nevidence: %s\n' "$evidence"
+}
+
+main() {
+  [ "$#" -ge 1 ] || { usage; exit 2; }
+  local action="$1"
+  shift
+  case "$action" in
+    launch)
+      [ "$#" -eq 1 ] || { usage; exit 2; }
+      validate_name "$1" 'run ID'
+      launch "$1"
+      ;;
+    doctor)
+      [ "$#" -eq 1 ] || { usage; exit 2; }
+      validate_name "$1" 'run ID'
+      doctor "$1"
+      ;;
+    run)
+      [ "$#" -ge 4 ] || { usage; exit 2; }
+      validate_name "$1" 'run ID'
+      run_cli "$@"
+      ;;
+    capture)
+      [ "$#" -eq 3 ] || { usage; exit 2; }
+      validate_name "$1" 'run ID'
+      capture_file "$@"
+      ;;
+    path)
+      [ "$#" -eq 2 ] || { usage; exit 2; }
+      validate_name "$1" 'run ID'
+      case "$2" in
+        state) state_path "$1" ;;
+        evidence) evidence_path "$1" ;;
+        config) config_path "$1" ;;
+        db) db_path "$1" ;;
+        binary) binary_path "$1" ;;
+        *) die "unknown path kind: $2" ;;
+      esac
+      ;;
+    cleanup)
+      [ "$#" -eq 1 ] || { usage; exit 2; }
+      validate_name "$1" 'run ID'
+      cleanup "$1"
+      ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"

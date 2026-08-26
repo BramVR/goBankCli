@@ -1,0 +1,4 @@
+interface:
+  display_name: "Verify gobankcli"
+  short_description: "Drive gobankcli offline and retain CLI proof"
+  default_prompt: "Use $verify-gobankcli to build and verify gobankcli through its real CLI with synthetic local state."
